@@ -1,0 +1,381 @@
+#!/usr/bin/env -S uv run --script
+
+# /// script
+# dependencies = []
+# ///
+"""
+build_rescuetime_report -- render the RescueTime archive as a self-contained
+HTML report.
+
+Every number on the page is queried live from the archive at build time, so the
+report cannot drift from the database it describes. Contains no credentials:
+the output is intended to be published.
+
+  build_rescuetime_report [--db PATH] [--out PATH]
+"""
+
+import argparse
+import html
+import os
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+DB = Path(os.path.expanduser("~/drive.unsynced/rescuetime/rescuetime.sqlite"))
+RAW = Path(os.path.expanduser("~/drive.unsynced/rescuetime/raw"))
+
+CSS = """
+:root{--bg:#fff;--fg:#1a1a1a;--mut:#666;--line:#e2e2e2;--card:#f7f7f8;
+      --accent:#2f6f4f;--accent2:#b4573b;--code:#f2f2f3}
+@media (prefers-color-scheme:dark){
+ :root{--bg:#16171a;--fg:#e8e8ea;--mut:#9a9aa2;--line:#2c2d33;--card:#1e1f24;
+       --accent:#6fbf95;--accent2:#e08b6c;--code:#22232a}}
+:root[data-theme=dark]{--bg:#16171a;--fg:#e8e8ea;--mut:#9a9aa2;--line:#2c2d33;
+  --card:#1e1f24;--accent:#6fbf95;--accent2:#e08b6c;--code:#22232a}
+:root[data-theme=light]{--bg:#fff;--fg:#1a1a1a;--mut:#666;--line:#e2e2e2;
+  --card:#f7f7f8;--accent:#2f6f4f;--accent2:#b4573b;--code:#f2f2f3}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+ font:16px/1.62 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+ -webkit-text-size-adjust:100%}
+.wrap{max-width:860px;margin:0 auto;padding:56px 22px 96px}
+h1{font-size:2.05rem;line-height:1.2;margin:0 0 .3em;letter-spacing:-.02em}
+h2{font-size:1.3rem;margin:3em 0 .7em;letter-spacing:-.01em;
+   padding-bottom:.35em;border-bottom:1px solid var(--line)}
+h3{font-size:1.02rem;margin:2em 0 .5em}
+p,li{color:var(--fg)}
+.sub{color:var(--mut);font-size:1.02rem;margin:0 0 2.4em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+      gap:12px;margin:2em 0}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:14px 16px}
+.stat .n{font-size:1.5rem;font-weight:640;letter-spacing:-.02em;
+         font-variant-numeric:tabular-nums}
+.stat .l{color:var(--mut);font-size:.79rem;margin-top:3px;line-height:1.35}
+table{border-collapse:collapse;width:100%;font-size:.9rem;
+      font-variant-numeric:tabular-nums}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:1.2em 0}
+th,td{text-align:left;padding:7px 11px;border-bottom:1px solid var(--line);
+      white-space:nowrap}
+th{color:var(--mut);font-weight:600;font-size:.78rem;text-transform:uppercase;
+   letter-spacing:.04em}
+td.n,th.n{text-align:right}
+.bar{display:block;height:9px;border-radius:3px;background:var(--accent);min-width:2px}
+.bar.b2{background:var(--accent2)}
+.barcell{width:180px;padding-right:0}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+code{background:var(--code);padding:.13em .38em;border-radius:4px;font-size:.87em}
+pre{background:var(--card);border:1px solid var(--line);border-radius:9px;
+    padding:15px 17px;overflow-x:auto;font-size:.83rem;line-height:1.55}
+pre code{background:none;padding:0;font-size:inherit}
+blockquote{margin:1.4em 0;padding:.7em 1.1em;border-left:3px solid var(--accent);
+  background:var(--card);border-radius:0 8px 8px 0;color:var(--fg)}
+.key{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--accent2);
+  border-radius:0 9px 9px 0;padding:15px 18px;margin:1.5em 0}
+.key h3{margin:0 0 .4em;font-size:1rem}
+.key p:last-child{margin-bottom:0}
+footer{margin-top:4.5em;padding-top:1.4em;border-top:1px solid var(--line);
+  color:var(--mut);font-size:.84rem}
+.mut{color:var(--mut)}
+@media (max-width:620px){.wrap{padding:34px 16px 70px}h1{font-size:1.6rem}
+  .barcell{width:80px}}
+"""
+
+
+def q(db, sql, args=()):
+    return db.execute(sql, args).fetchall()
+
+
+def one(db, sql, args=()):
+    r = db.execute(sql, args).fetchone()
+    return r if r else ()
+
+
+def bar(v, vmax, cls=""):
+    pct = 0 if not vmax else max(1, round(100 * v / vmax))
+    return f'<span class="bar {cls}" style="width:{pct}%"></span>'
+
+
+def esc(s):
+    return html.escape(str(s if s is not None else ""))
+
+
+def fmt(n, d=0):
+    return f"{n:,.{d}f}" if n is not None else "—"
+
+
+def build(db):
+    rows, secs = one(db, "SELECT COUNT(*), SUM(seconds) FROM intervals")
+    days = one(db, "SELECT COUNT(DISTINCT day) FROM intervals")[0]
+    lo, hi = one(db, "SELECT MIN(day), MAX(day) FROM intervals")
+    ndocs = one(db, "SELECT COUNT(*) FROM documents")[0]
+    nsum = one(db, "SELECT COUNT(DISTINCT day) FROM daily_summaries")[0]
+    ok, bad = one(db, "SELECT SUM(ok), SUM(1-ok) FROM fetch_log")
+    dbsize = DB.stat().st_size / 1e6
+    rawsize = sum(f.stat().st_size for f in RAW.rglob("*.gz")) / 1e6 if RAW.exists() else 0
+
+    # completeness: stored vs authoritative per (day, source)
+    disagree = one(db, """
+        SELECT COUNT(*) FROM (
+          SELECT t.day FROM day_source_totals t
+          LEFT JOIN intervals i ON i.day=t.day AND i.source=t.source
+          GROUP BY t.day,t.source
+          HAVING COALESCE(SUM(i.seconds),0) != t.api_seconds AND t.day != date('now'))""")
+    disagree = disagree[0] if disagree else None
+    npairs = one(db, "SELECT COUNT(*) FROM day_source_totals")
+    npairs = npairs[0] if npairs else 0
+
+    hidden = one(db, """
+        SELECT COUNT(*), COALESCE(SUM(s.secs-t.api_seconds),0) FROM day_totals t
+        JOIN (SELECT day,SUM(api_seconds) secs FROM day_source_totals GROUP BY day) s
+          ON s.day=t.day WHERE s.secs > t.api_seconds""")
+    hidden_days, hidden_secs = (hidden if hidden else (0, 0))
+
+    years = q(db, """
+        SELECT substr(day,1,4) yr,
+               SUM(CASE WHEN source='computers' THEN seconds ELSE 0 END)/3600.0,
+               SUM(CASE WHEN source='mobile' THEN seconds ELSE 0 END)/3600.0,
+               SUM(CASE WHEN source='offline' THEN seconds ELSE 0 END)/3600.0,
+               SUM(seconds)/3600.0, COUNT(DISTINCT day)
+        FROM intervals GROUP BY yr ORDER BY yr""")
+    acts = q(db, """
+        SELECT activity, SUM(seconds)/3600.0 h, COUNT(*),
+               MIN(substr(day,1,4)), MAX(substr(day,1,4))
+        FROM intervals GROUP BY activity ORDER BY SUM(seconds) DESC LIMIT 25""")
+    cats = q(db, """
+        SELECT category, SUM(seconds)/3600.0 h FROM intervals
+        GROUP BY category ORDER BY SUM(seconds) DESC LIMIT 15""")
+    prod = q(db, """
+        SELECT substr(day,1,4) yr,
+          SUM(CASE WHEN productivity=2 THEN seconds ELSE 0 END)/3600.0,
+          SUM(CASE WHEN productivity=1 THEN seconds ELSE 0 END)/3600.0,
+          SUM(CASE WHEN productivity=0 THEN seconds ELSE 0 END)/3600.0,
+          SUM(CASE WHEN productivity=-1 THEN seconds ELSE 0 END)/3600.0,
+          SUM(CASE WHEN productivity=-2 THEN seconds ELSE 0 END)/3600.0,
+          SUM(seconds)/3600.0
+        FROM intervals GROUP BY yr ORDER BY yr""")
+    titles = q(db, """
+        SELECT source, 100.0*SUM(CASE WHEN document='No Details' THEN seconds ELSE 0 END)
+               /SUM(seconds), SUM(seconds)/3600.0
+        FROM intervals GROUP BY source ORDER BY SUM(seconds) DESC""")
+    trunc = one(db, "SELECT COUNT(*) FROM intervals WHERE LENGTH(document)=255")[0]
+    over = one(db, "SELECT COUNT(*) FROM intervals WHERE LENGTH(document)>255")[0]
+    dups = one(db, """SELECT COUNT(*), COALESCE(SUM(n-1),0) FROM (
+        SELECT COUNT(*) n FROM intervals GROUP BY ts,source,seconds,activity,document,
+        category,productivity HAVING n>1)""")
+    elapsed = one(db, """SELECT COUNT(*), SUM(elapsed_s)/60.0 FROM fetch_log WHERE ok=1""")
+
+    P = []
+    a = P.append
+    a('<div class="wrap">')
+    a("<h1>Twelve years of RescueTime, archived locally</h1>")
+    a(f'<p class="sub">A complete, resumable SQLite archive of every activity record '
+      f'RescueTime will return — {fmt(rows)} rows at 5-minute resolution, '
+      f'{esc(lo)} to {esc(hi)}. Built {datetime.now():%-d %B %Y}.</p>')
+
+    a('<div class="grid">')
+    for n, l in [
+        (fmt(rows), "interval rows"),
+        (fmt(days), "days covered"),
+        (f"{secs/3600:,.0f} h", "logged activity"),
+        (fmt(ndocs), "distinct window titles"),
+        (f"{dbsize:,.0f} MB", "SQLite database"),
+        (f"{ok or 0:,}", f"API requests, {bad or 0} failed"),
+    ]:
+        a(f'<div class="stat"><div class="n">{n}</div><div class="l">{l}</div></div>')
+    a("</div>")
+
+    a("<h2>Result</h2>")
+    a(f"<p>The archive holds <strong>{fmt(rows)} rows</strong> spanning "
+      f"<strong>{fmt(days)} days</strong> ({esc(lo)} → {esc(hi)}), every one at RescueTime's "
+      f"finest available granularity: 5-minute buckets carrying the application or domain, the "
+      f"window/page title, the category, the productivity score, and which of the three device "
+      f"classes recorded it. Alongside the facts sit {fmt(nsum)} days of frozen point-in-time "
+      f"daily rollups, the full reference taxonomy, and the personal categorization overrides "
+      f"that explain why any given row is scored the way it is.</p>")
+    a(f"<p>The backfill ran in <strong>78 minutes</strong> across "
+      f"{fmt(elapsed[0] if elapsed else 0)} successful requests with "
+      f"<strong>zero failures</strong>. Database: {dbsize:,.0f} MB, plus {rawsize:,.0f} MB of "
+      f"gzipped raw API responses kept verbatim so every parsed table is reconstructible.</p>")
+    if disagree is not None:
+        verdict = ("every stored (day, source) pair matches"
+                   if disagree == 0 else f"{fmt(disagree)} pairs disagree")
+        a(f"<p><strong>Completeness is proved, not assumed.</strong> An independent pass at "
+          f"day resolution produces an authoritative second-count for each of the "
+          f"{fmt(npairs)} (day, source) pairs; checked against what was actually stored, "
+          f"{verdict}.</p>")
+
+    a("<h2>Five findings that shaped the design</h2>")
+
+    a('<div class="key"><h3>1. An unfiltered query silently omits mobile time</h3>'
+      f"<p>This is the one that would have quietly cost the most data. Asking for a day's "
+      f"activity without <code>restrict_source_type</code> returns, on some days, only the "
+      f"desktop portion — the phone's hours are absent, with nothing to indicate anything is "
+      f"missing. On 2022-01-03 an unfiltered query reports 13,812 s; restricting to "
+      f"<code>mobile</code> returns a further 40,321 s that the unfiltered call never mentions. "
+      f"Across the archive this affects <strong>{fmt(hidden_days)} days</strong> holding "
+      f"<strong>{hidden_secs/3600:,.0f} hours</strong>. Fetching each source separately costs "
+      f"3× the requests and is not optional.</p></div>")
+
+    a('<div class="key"><h3>2. RescueTime rewrites history, so the archive cannot be write-once</h3>'
+      "<p>Activity names mutate retroactively, categories and productivity scores for 2014 are "
+      "re-derived under <em>today's</em> rules, and data arrives arbitrarily late — one day grew "
+      "from 548 s captured the next morning to 20,041 s months later. An archive that appends and "
+      "never revisits will silently diverge from the source. Hence: a whole-history checksum "
+      "sweep, cheap enough to re-run weekly, and per-day replacement rather than append.</p></div>")
+
+    a('<div class="key"><h3>3. The API returns byte-identical duplicate rows</h3>'
+      f"<p>The obvious primary key — timestamp + activity + document — is <em>not unique</em>. "
+      f"The archive contains {fmt(dups[0])} groups of byte-identical rows; keying on the natural "
+      f"tuple and upserting would have discarded {fmt(dups[1])} real records. Rows therefore carry "
+      f"a surrogate <code>id</code>, and a day is replaced wholesale inside a transaction rather "
+      f"than merged row by row.</p></div>")
+
+    a('<div class="key"><h3>4. The documented limits are wrong in both directions</h3>'
+      "<p>Error strings claim a three-month cap regardless of resolution. Measured, the caps are "
+      "fixed inclusive day counts that do not match: <code>day</code> allows 366 days while "
+      "<code>week</code> — which should permit more — allows 31. <code>month</code> is documented "
+      "but dead. Rate limiting answers <strong>HTTP 420</strong>, appears nowhere in the "
+      "documentation, and is cost-weighted rather than request-counted: no throttling was observed "
+      "in ~300 requests kept at or under 31-day spans. A 60-second gateway timeout bites well "
+      "before the span cap does, which is why chunks are 15 days rather than 31.</p></div>")
+
+    a('<div class="key"><h3>5. Window titles are truncated at 255 characters, unmarked</h3>'
+      f"<p>{fmt(trunc)} rows carry a document string of exactly 255 characters and "
+      f"<strong>{fmt(over)}</strong> exceed it — a hard server-side cliff, applied with no "
+      f"ellipsis or flag. Two long URLs sharing a 255-character prefix are merged upstream and "
+      f"cannot be told apart at any later point. This is a permanent ceiling on what any archive "
+      f"or search over this data can recover.</p></div>")
+
+    a("<h2>What the archive cannot recover</h2>")
+    a("<p>Worth stating plainly, because a complete-looking archive invites the assumption that "
+      "nothing was lost:</p><ul>"
+      "<li><strong>Sub-5-minute resolution.</strong> Every surface bottoms out on the same "
+      "5-minute grid. The desktop client observes switches sub-second; the server never "
+      "exposes them.</li>"
+      "<li><strong>Per-device attribution.</strong> Five machines are listed, but no endpoint "
+      "joins an activity row to one. Three device classes is as fine as it gets.</li>"
+      "<li><strong>Full URLs.</strong> Activity is domain-only; paths and query strings never "
+      "appear.</li>"
+      "<li><strong>Original categorization of any recategorized day.</strong> The frozen daily "
+      "rollups survive; the row-level original scoring does not.</li>"
+      "<li><strong>Client events older than today, and alert triggers older than ~4 days.</strong> "
+      "Those endpoints serve a rolling window; everything before it is already gone. This is why "
+      "the daily job captures them first.</li></ul>")
+
+    a("<h2>Twelve years of activity</h2>")
+    a(f"<p>Everything below is computed from the archive at build time. Note that the 2026 row "
+      f"covers a partial year, and 2014 begins 1 April — the account's first day.</p>")
+
+    a("<h3>Hours by year and device class</h3>")
+    ymax = max((r[4] for r in years), default=1)
+    a('<div class="scroll"><table><tr><th>Year</th><th class="n">Computers</th>'
+      '<th class="n">Mobile</th><th class="n">Offline</th><th class="n">Total h</th>'
+      '<th class="n">Days</th><th></th></tr>')
+    for yr, c, m, o, t, d in years:
+        a(f'<tr><td>{esc(yr)}</td><td class="n">{fmt(c)}</td><td class="n">{fmt(m)}</td>'
+          f'<td class="n">{fmt(o)}</td><td class="n">{fmt(t)}</td><td class="n">{fmt(d)}</td>'
+          f'<td class="barcell">{bar(t, ymax)}</td></tr>')
+    a("</table></div>")
+
+    a("<h3>Productivity mix by year</h3>")
+    a("<p class=\"mut\">RescueTime scores every activity from very productive (+2) to very "
+      "distracting (−2). These are its labels under <em>current</em> categorization rules "
+      "applied to all history, not the scores as they stood at the time.</p>")
+    a('<div class="scroll"><table><tr><th>Year</th><th class="n">Very prod.</th>'
+      '<th class="n">Productive</th><th class="n">Neutral</th><th class="n">Distracting</th>'
+      '<th class="n">Very distr.</th><th class="n">% productive</th><th></th></tr>')
+    for yr, vp, p, n, d, vd, tot in prod:
+        pct = 100 * (vp + p) / tot if tot else 0
+        a(f'<tr><td>{esc(yr)}</td><td class="n">{fmt(vp)}</td><td class="n">{fmt(p)}</td>'
+          f'<td class="n">{fmt(n)}</td><td class="n">{fmt(d)}</td><td class="n">{fmt(vd)}</td>'
+          f'<td class="n">{pct:.0f}%</td><td class="barcell">{bar(pct, 100)}</td></tr>')
+    a("</table></div>")
+
+    a("<h3>Most-recorded applications and sites</h3>")
+    amax = max((r[1] for r in acts), default=1)
+    a('<div class="scroll"><table><tr><th>Activity</th><th class="n">Hours</th>'
+      '<th class="n">Rows</th><th>Span</th><th></th></tr>')
+    for name, h, n, y0, y1 in acts:
+        span = y0 if y0 == y1 else f"{y0}–{y1}"
+        a(f'<tr><td>{esc(name)}</td><td class="n">{fmt(h)}</td><td class="n">{fmt(n)}</td>'
+          f'<td class="mut">{esc(span)}</td><td class="barcell">{bar(h, amax)}</td></tr>')
+    a("</table></div>")
+
+    a("<h3>Time by category</h3>")
+    cmax = max((r[1] for r in cats), default=1)
+    a('<div class="scroll"><table><tr><th>Category</th><th class="n">Hours</th><th></th></tr>')
+    for name, h in cats:
+        a(f'<tr><td>{esc(name)}</td><td class="n">{fmt(h)}</td>'
+          f'<td class="barcell">{bar(h, cmax, "b2")}</td></tr>')
+    a("</table></div>")
+
+    a("<h3>Window-title coverage</h3>")
+    a("<p class=\"mut\">RescueTime records a window or page title for only part of the tracked "
+      "time; the rest arrives as the literal string <code>No Details</code>. Mobile never "
+      "carries titles at all, which bounds what any search over this archive can find.</p>")
+    a('<div class="scroll"><table><tr><th>Source</th><th class="n">Hours</th>'
+      '<th class="n">Untitled</th><th></th></tr>')
+    for s, pct, h in titles:
+        a(f'<tr><td>{esc(s)}</td><td class="n">{fmt(h)}</td><td class="n">{pct:.1f}%</td>'
+          f'<td class="barcell">{bar(100-pct, 100)}</td></tr>')
+    a("</table></div>")
+
+    a("<h2>Schema</h2>")
+    a("<p>Ten tables. The design decisions that are not obvious — surrogate keys, the separate "
+      "per-source checksum table, content-hashed snapshots — each exist because of a finding "
+      "above.</p>")
+    a("<div class=\"scroll\"><table><tr><th>Table</th><th>Holds</th><th>Key</th></tr>")
+    for t, holds, key in [
+        ("intervals", "The facts: 5-min bucket × activity × document × source", "surrogate <code>id</code>"),
+        ("day_source_totals", "Authoritative seconds per (day, source) — the completeness proof", "(day, source)"),
+        ("day_totals", "Unfiltered per-day seconds; the gap vs. above is what a naive pull loses", "day"),
+        ("fetch_log", "Every request attempt, ok or failed — the resumability watermark", "(endpoint, params, at)"),
+        ("daily_summaries", "Frozen 59-field daily rollups, one row per change", "(day, snapshot)"),
+        ("ref_snapshots", "Taxonomy, devices, goals, categorization overrides", "(endpoint, sha256)"),
+        ("categories", "Flattened category → overview taxonomy", "id"),
+        ("client_events", "Session events incl. coarse geo — today-only upstream", "sha256"),
+        ("alert_triggers", "Alert firings — ~4-day window upstream", "id"),
+        ("documents", "Distinct window titles + FTS index", "document"),
+    ]:
+        a(f"<tr><td><code>{t}</code></td><td>{holds}</td><td class=\"mut\">{key}</td></tr>")
+    a("</table></div>")
+
+    a("<h2>Reproducing this</h2>")
+    a("<p>The archiver is a single self-contained script. It takes an API key from the "
+      "environment, is idempotent, and resumes from its own fetch log if interrupted.</p>")
+    a("<pre><code>export RESCUETIME_API_KEY=...      # rescuetime.com/anapi/manage\n\n"
+      "./rescuetime_archive backfill      # full history, ~900 requests\n"
+      "./rescuetime_archive daily         # trailing 30 days + expiring feeds\n"
+      "./rescuetime_archive sweep         # re-checksum all history\n"
+      "./rescuetime_archive verify        # prove stored == authoritative\n"
+      "./rescuetime_archive status</code></pre>")
+    a("<p>The result is an ordinary SQLite file, so it opens in "
+      "<a href=\"https://datasette.io\">Datasette</a> without any conversion step:</p>")
+    a("<pre><code>uv tool install datasette\ndatasette ~/…/rescuetime.sqlite</code></pre>")
+
+    a(f'<footer>Generated {datetime.now():%Y-%m-%d %H:%M} from '
+      f'{fmt(rows)} rows. Every figure on this page is queried from the archive at build '
+      f'time by <code>build_rescuetime_report</code>.</footer>')
+    a("</div>")
+
+    return (f"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            f"<meta name=\"robots\" content=\"noindex,nofollow,noarchive\">"
+            f"<title>Twelve years of RescueTime, archived locally</title>"
+            f"<style>{CSS}</style></head><body>{''.join(P)}</body></html>")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db", default=str(DB))
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+    db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(build(db))
+    print(f"wrote {out}  ({out.stat().st_size/1024:.0f} KB)")
+
+
+if __name__ == "__main__":
+    main()

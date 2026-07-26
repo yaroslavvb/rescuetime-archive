@@ -1,0 +1,740 @@
+#!/usr/bin/env -S uv run --script
+
+# /// script
+# dependencies = [
+#     "requests",
+#     "sqlite-utils",
+# ]
+# ///
+"""
+rescuetime_archive -- complete, resumable local archive of the RescueTime account.
+
+The API is the only export RescueTime offers, and it rewrites history: activity
+names mutate, categories are re-derived under today's rules, data arrives days
+late, and `anapi/data` returns byte-identical duplicate rows. So rows carry a
+surrogate key, a day is always replaced wholesale rather than upserted, and a
+periodic checksum sweep over the whole history is what detects retroactive edits.
+
+Commands:
+  rescuetime_archive backfill        # 2014-04-01 -> today, ~900 requests, ~2-3h
+  rescuetime_archive daily           # trailing 30 days + ephemeral feeds, <1 min
+  rescuetime_archive sweep           # per-day checksums over all history, ~4 min
+  rescuetime_archive verify          # report days where stored != authoritative
+  rescuetime_archive status          # coverage, watermark, row counts
+
+All commands are idempotent and resumable: work already recorded ok in fetch_log
+is skipped unless --refresh is passed.
+
+DB:  ~/drive.unsynced/rescuetime/rescuetime.sqlite   (never under ~/drive or
+     ~/Dropbox -- a WAL-mode file rewritten daily wedges a sync engine)
+Raw: ~/drive.unsynced/rescuetime/raw/YYYY/MM/*.json.gz  (kept forever; the
+     parsed tables are reconstructible from these, the reverse is not true)
+"""
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import requests
+
+ROOT = Path(os.path.expanduser("~/drive.unsynced/rescuetime"))
+DB_PATH = ROOT / "rescuetime.sqlite"
+RAW_DIR = ROOT / "raw"
+
+ANAPI = "https://www.rescuetime.com/anapi"
+RESOURCE = "https://www.rescuetime.com/api/resource"
+
+ARCHIVE_START = date(2014, 4, 1)      # /api/resource/users.created_at
+SOURCES = ["computers", "mobile", "offline"]
+
+CHUNK_DAYS = 15        # minute-resolution cap is 31d, but a 60s gateway timeout
+                       # bites well before that; 15d measures 7-12s per request
+SWEEP_DAYS = 31        # day-resolution allows 366, but >31d spans trip the 420
+SPACING = 1.2          # seconds between requests; zero 420s observed at <=31d
+TIMEOUT = 90
+
+# Resource endpoints with no server-side history: snapshot by content hash, so
+# a stable day costs zero rows. profile_entities holds the personal
+# categorization overrides that explain why rows are scored as they are.
+REF_ENDPOINTS = [
+    "categories", "overviews", "productivities", "device_types", "devices",
+    "schedules", "goals", "alerts", "profile_entities", "users",
+    "users/settings", "accounts", "taxonomies/overview_tree",
+]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS intervals (
+    id           INTEGER PRIMARY KEY,
+    day          TEXT NOT NULL,
+    ts           TEXT NOT NULL,
+    source       TEXT NOT NULL,
+    seconds      INTEGER NOT NULL,
+    activity     TEXT NOT NULL,
+    document     TEXT NOT NULL,
+    category     TEXT NOT NULL,
+    productivity INTEGER NOT NULL,
+    fetched_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS intervals_day_src ON intervals(day, source);
+CREATE INDEX IF NOT EXISTS intervals_ts      ON intervals(ts);
+CREATE INDEX IF NOT EXISTS intervals_act     ON intervals(activity, seconds);
+
+-- Unfiltered per-day totals. NOT authoritative: on 28 days an unfiltered query
+-- omits mobile time entirely (2022-01-03: 13,812s unfiltered vs 40,321s of
+-- mobile reachable only via restrict_source_type). Kept because the gap against
+-- day_source_totals is exactly the data a naive single-pass archive would lose.
+CREATE TABLE IF NOT EXISTS day_totals (
+    day          TEXT PRIMARY KEY,
+    api_seconds  INTEGER NOT NULL,
+    checked_at   TEXT NOT NULL,
+    prev_seconds INTEGER,
+    changed_at   TEXT
+);
+
+-- The real completeness baseline: one authoritative total per (day, source).
+CREATE TABLE IF NOT EXISTS day_source_totals (
+    day          TEXT NOT NULL,
+    source       TEXT NOT NULL,
+    api_seconds  INTEGER NOT NULL,
+    checked_at   TEXT NOT NULL,
+    prev_seconds INTEGER,
+    changed_at   TEXT,
+    PRIMARY KEY (day, source)
+);
+
+CREATE TABLE IF NOT EXISTS fetch_log (
+    endpoint    TEXT NOT NULL,
+    params_key  TEXT NOT NULL,
+    fetched_at  TEXT NOT NULL,
+    http_status INTEGER,
+    rows        INTEGER,
+    seconds     INTEGER,
+    bytes       INTEGER,
+    elapsed_s   REAL,
+    ok          INTEGER NOT NULL,
+    error       TEXT,
+    PRIMARY KEY (endpoint, params_key, fetched_at)
+);
+
+CREATE TABLE IF NOT EXISTS daily_summaries (
+    day      TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    raw      TEXT NOT NULL,
+    sha256   TEXT NOT NULL,
+    PRIMARY KEY (day, snapshot)
+);
+
+CREATE TABLE IF NOT EXISTS ref_snapshots (
+    endpoint    TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    sha256      TEXT NOT NULL,
+    PRIMARY KEY (endpoint, sha256)
+);
+
+CREATE TABLE IF NOT EXISTS client_events (
+    sha256            TEXT PRIMARY KEY,
+    user_id           INTEGER,
+    created_at        TEXT,
+    cio_name          TEXT,
+    event_description TEXT,
+    start_time        TEXT,
+    duration          REAL,
+    originator_id     INTEGER,
+    originator_type   TEXT,
+    ip_geo            TEXT,
+    details           TEXT,
+    captured_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alert_triggers (
+    id          INTEGER PRIMARY KEY,
+    alert_id    INTEGER,
+    description TEXT,
+    created_at  TEXT,
+    captured_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS documents (
+    document      TEXT PRIMARY KEY,
+    activity      TEXT,
+    first_seen    TEXT,
+    last_seen     TEXT,
+    total_seconds INTEGER,
+    n_rows        INTEGER
+);
+"""
+
+
+def api_key():
+    """$RESCUETIME_API_KEY, else the key already in rescuetime_yesterday.
+
+    Never hardcode it here -- this file is published publicly; the sibling
+    script is not.
+    """
+    env = os.environ.get("RESCUETIME_API_KEY")
+    if env:
+        return env.strip()
+    src = Path(__file__).resolve().parent / "rescuetime_yesterday"
+    if src.exists():
+        m = re.search(r'API_KEY\s*=\s*"([^"]+)"', src.read_text())
+        if m:
+            return m.group(1)
+    sys.exit("no API key: set RESCUETIME_API_KEY (get one at "
+             "https://www.rescuetime.com/anapi/manage)")
+
+
+KEY = None
+SESSION = requests.Session()
+_last_request = [0.0]
+
+
+def get(url, params=None, tries=3):
+    """One request with the failure modes that actually occur.
+
+    420 = throttled (undocumented; clears in ~5 min), 504 = the 60s gateway
+    timeout on an over-large span, 400 = span cap exceeded and is trustworthy
+    even while throttled. Bearer auth works on both APIs and keeps the key out
+    of URLs and logs.
+    """
+    headers = {"Authorization": f"Bearer {KEY}"}
+    for attempt in range(tries):
+        wait = SPACING - (time.time() - _last_request[0])
+        if wait > 0:
+            time.sleep(wait)
+        t0 = time.time()
+        try:
+            r = SESSION.get(url, params=params, headers=headers, timeout=TIMEOUT)
+        except requests.RequestException as e:
+            if attempt == tries - 1:
+                raise
+            print(f"    network error ({e}); retry in 30s", flush=True)
+            time.sleep(30)
+            continue
+        finally:
+            _last_request[0] = time.time()
+        elapsed = time.time() - t0
+
+        if r.status_code == 200:
+            return r, elapsed
+        if r.status_code == 420:
+            print(f"    420 throttled; sleeping 300s (attempt {attempt + 1})", flush=True)
+            time.sleep(300)
+            continue
+        if r.status_code == 504:
+            return None, elapsed          # caller halves the chunk
+        r.raise_for_status()
+    raise RuntimeError(f"exhausted retries: {url}")
+
+
+def connect():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(DB_PATH, timeout=60)
+    db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+    db.executescript(SCHEMA)
+    db.commit()
+    return db
+
+
+def now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def log_fetch(db, endpoint, params_key, status, rows, seconds, nbytes, elapsed, ok, error=None):
+    db.execute(
+        "INSERT OR REPLACE INTO fetch_log VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (endpoint, params_key, now(), status, rows, seconds, nbytes, elapsed, int(ok), error),
+    )
+    db.commit()
+
+
+def already_ok(db, endpoint, params_key):
+    row = db.execute(
+        "SELECT 1 FROM fetch_log WHERE endpoint=? AND params_key=? AND ok=1 LIMIT 1",
+        (endpoint, params_key),
+    ).fetchone()
+    return row is not None
+
+
+def save_raw(name, payload):
+    p = RAW_DIR / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(p, "wt", encoding="utf-8") as f:
+        f.write(payload)
+    return len(payload)
+
+
+def chunks(start, end, size):
+    cur = start
+    while cur <= end:
+        stop = min(cur + timedelta(days=size - 1), end)
+        yield cur, stop
+        cur = stop + timedelta(days=1)
+
+
+# --------------------------------------------------------------- reference
+
+def snapshot_refs(db):
+    print("== reference + config snapshots ==", flush=True)
+    for ep in REF_ENDPOINTS:
+        try:
+            r, elapsed = get(f"{RESOURCE}/{ep}")
+        except Exception as e:
+            print(f"  {ep}: FAILED {e}", flush=True)
+            log_fetch(db, f"resource/{ep}", "-", None, None, None, None, None, False, str(e))
+            continue
+        if r is None:
+            print(f"  {ep}: 504", flush=True)
+            continue
+        body = r.text
+        # 404s on the Resource API return HTML, not JSON
+        if not body.lstrip().startswith(("{", "[")):
+            print(f"  {ep}: non-JSON response ({len(body)}B), skipped", flush=True)
+            log_fetch(db, f"resource/{ep}", "-", r.status_code, None, None, len(body), elapsed,
+                      False, "non-JSON")
+            continue
+        sha = hashlib.sha256(body.encode()).hexdigest()
+        db.execute("INSERT OR IGNORE INTO ref_snapshots VALUES (?,?,?,?)",
+                   (ep, now(), body, sha))
+        db.commit()
+        log_fetch(db, f"resource/{ep}", "-", r.status_code, None, None, len(body), elapsed, True)
+        print(f"  {ep}: {len(body)}B", flush=True)
+
+    # flatten the taxonomy so archived integers are interpretable
+    row = db.execute(
+        "SELECT payload FROM ref_snapshots WHERE endpoint='categories' "
+        "ORDER BY captured_at DESC LIMIT 1").fetchone()
+    if row:
+        try:
+            cats = json.loads(row[0])
+            db.execute("DROP TABLE IF EXISTS categories")
+            db.execute("CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT, "
+                       "short_name TEXT, overview_id INTEGER, overview_name TEXT, score INTEGER)")
+            db.executemany("INSERT OR REPLACE INTO categories VALUES (?,?,?,?,?,?)", [
+                (c.get("id"), c.get("name"), c.get("short_name"), c.get("overview_id"),
+                 c.get("overview_name"), c.get("score")) for c in cats])
+            db.commit()
+            print(f"  categories flattened: {len(cats)} rows", flush=True)
+        except Exception as e:
+            print(f"  categories flatten failed: {e}", flush=True)
+
+
+# --------------------------------------------------------------- sweep
+
+def _sweep_pass(db, start, end, source, refresh):
+    """One day+overview pass. source=None is the unfiltered pass."""
+    table = "day_totals" if source is None else "day_source_totals"
+    label = source or "unfiltered"
+    changed, n = [], 0
+    for c0, c1 in chunks(start, end, SWEEP_DAYS):
+        pk = f"sweep;src={label};{c0}..{c1}"
+        if already_ok(db, "anapi/data", pk) and not refresh:
+            continue
+        params = {"perspective": "interval", "resolution_time": "day",
+                  "restrict_kind": "overview", "restrict_begin": c0.isoformat(),
+                  "restrict_end": c1.isoformat(), "format": "json"}
+        if source:
+            params["restrict_source_type"] = source
+        r, elapsed = get(f"{ANAPI}/data", params)
+        if r is None:
+            log_fetch(db, "anapi/data", pk, 504, None, None, None, elapsed, False, "gateway timeout")
+            continue
+        body = r.json()
+        if "rows" not in body:
+            log_fetch(db, "anapi/data", pk, 200, None, None, len(r.content), elapsed, False,
+                      json.dumps(body)[:300])
+            continue
+        totals = {}
+        for row in body["rows"]:
+            totals[row[0][:10]] = totals.get(row[0][:10], 0) + row[1]
+        for day, secs in totals.items():
+            if source is None:
+                prev = db.execute("SELECT api_seconds FROM day_totals WHERE day=?",
+                                  (day,)).fetchone()
+                if prev and prev[0] != secs:
+                    changed.append((day, prev[0], secs))
+                    db.execute("UPDATE day_totals SET api_seconds=?, checked_at=?, "
+                               "prev_seconds=?, changed_at=? WHERE day=?",
+                               (secs, now(), prev[0], now(), day))
+                elif not prev:
+                    db.execute("INSERT INTO day_totals (day, api_seconds, checked_at) "
+                               "VALUES (?,?,?)", (day, secs, now()))
+                else:
+                    db.execute("UPDATE day_totals SET checked_at=? WHERE day=?", (now(), day))
+            else:
+                prev = db.execute("SELECT api_seconds FROM day_source_totals WHERE day=? "
+                                  "AND source=?", (day, source)).fetchone()
+                if prev and prev[0] != secs:
+                    changed.append((day, prev[0], secs))
+                    db.execute("UPDATE day_source_totals SET api_seconds=?, checked_at=?, "
+                               "prev_seconds=?, changed_at=? WHERE day=? AND source=?",
+                               (secs, now(), prev[0], now(), day, source))
+                elif not prev:
+                    db.execute("INSERT INTO day_source_totals (day, source, api_seconds, "
+                               "checked_at) VALUES (?,?,?,?)", (day, source, secs, now()))
+                else:
+                    db.execute("UPDATE day_source_totals SET checked_at=? WHERE day=? "
+                               "AND source=?", (now(), day, source))
+        db.commit()
+        log_fetch(db, "anapi/data", pk, 200, len(body["rows"]), sum(totals.values()),
+                  len(r.content), elapsed, True)
+        n += 1
+    print(f"  {label}: {n} chunks, {len(changed)} days changed", flush=True)
+    return changed
+
+
+def sweep(db, start, end, refresh=False):
+    """Authoritative per-(day, source) seconds -- the only thing that detects a
+    retroactive edit or a late arrival anywhere in the history.
+
+    The per-source passes are the real baseline. The unfiltered pass is kept
+    only to measure what a single-pass archive would have silently lost.
+    """
+    print(f"== checksum sweep {start} -> {end} ==", flush=True)
+    changed = _sweep_pass(db, start, end, None, refresh)
+    all_changed = {d for d, _, _ in changed}
+    for source in SOURCES:
+        for d, _, _ in _sweep_pass(db, start, end, source, refresh):
+            all_changed.add(d)
+    if all_changed:
+        print(f"  !! {len(all_changed)} days changed since last sweep", flush=True)
+        for day in sorted(all_changed)[:20]:
+            print(f"     {day}", flush=True)
+    return sorted(all_changed)
+
+
+# --------------------------------------------------------------- summaries
+
+def fetch_summaries(db, start, end):
+    """Frozen point-in-time daily rollups -- 59 fields/day, entire history in
+    one request. These differ from re-deriving from anapi/data, because anapi
+    re-applies today's categorization rules to old days."""
+    print("== daily_user_summaries (frozen rollups) ==", flush=True)
+    r, elapsed = get(f"{RESOURCE}/daily_user_summaries", {
+        "start_date": start.isoformat(), "end_date": end.isoformat(), "verbose": "true"})
+    if r is None:
+        print("  504", flush=True)
+        return
+    rows = r.json()
+    if isinstance(rows, dict):
+        rows = rows.get("rows", [])
+    save_raw(f"daily_user_summaries-{end.isoformat()}.json.gz", r.text)
+    snap = date.today().isoformat()
+    added = 0
+    for row in rows:
+        day = (row.get("date") or "")[:10]
+        if not day:
+            continue
+        blob = json.dumps(row, sort_keys=True)
+        sha = hashlib.sha256(blob.encode()).hexdigest()
+        prev = db.execute("SELECT sha256 FROM daily_summaries WHERE day=? "
+                          "ORDER BY snapshot DESC LIMIT 1", (day,)).fetchone()
+        if prev and prev[0] == sha:
+            continue
+        db.execute("INSERT OR REPLACE INTO daily_summaries VALUES (?,?,?,?)",
+                   (day, snap, blob, sha))
+        added += 1
+    db.commit()
+    log_fetch(db, "resource/daily_user_summaries", f"{start}..{end}", 200, len(rows), None,
+              len(r.content), elapsed, True)
+    print(f"  {len(rows)} days returned, {added} new/changed snapshots", flush=True)
+
+
+# --------------------------------------------------------------- ephemeral
+
+def fetch_ephemeral(db):
+    """user_client_events is TODAY ONLY and ignores pagination -- every past day
+    of it is already unrecoverable. Alert triggers hold ~4 days."""
+    print("== ephemeral feeds (capture-or-lose-forever) ==", flush=True)
+    try:
+        r, elapsed = get(f"{RESOURCE}/user_client_events")
+        if r is not None and r.text.lstrip().startswith(("[", "{")):
+            rows = r.json()
+            rows = rows.get("rows", rows) if isinstance(rows, dict) else rows
+            save_raw(f"client_events-{date.today().isoformat()}.json.gz", r.text)
+            for row in rows:
+                blob = json.dumps(row, sort_keys=True)
+                sha = hashlib.sha256(blob.encode()).hexdigest()
+                db.execute(
+                    "INSERT OR IGNORE INTO client_events (sha256, user_id, created_at, cio_name,"
+                    " event_description, start_time, duration, originator_id, originator_type,"
+                    " ip_geo, details, captured_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (sha, row.get("user_id"), row.get("created_at"), row.get("cio_name"),
+                     row.get("event_description"), row.get("start_time"), row.get("duration"),
+                     row.get("originator_id"), row.get("originator_type"),
+                     json.dumps(row.get("ip_geo")) if row.get("ip_geo") else None,
+                     blob, now()))
+            db.commit()
+            print(f"  user_client_events: {len(rows)} rows", flush=True)
+    except Exception as e:
+        print(f"  user_client_events FAILED: {e}", flush=True)
+
+    for op in ("status", "list"):
+        try:
+            r, _ = get(f"{ANAPI}/alerts_feed", {"op": op})
+            if r is None or not r.text.lstrip().startswith(("[", "{")):
+                continue
+            rows = r.json()
+            if op == "status" and isinstance(rows, list):
+                for row in rows:
+                    db.execute("INSERT OR REPLACE INTO alert_triggers VALUES (?,?,?,?,?)",
+                               (row.get("id"), row.get("alert_id"), row.get("description"),
+                                row.get("created_at"), now()))
+                db.commit()
+            print(f"  alerts_feed op={op}: {len(rows)} rows", flush=True)
+        except Exception as e:
+            print(f"  alerts_feed op={op} FAILED: {e}", flush=True)
+
+
+# --------------------------------------------------------------- facts
+
+def col_index(headers):
+    idx = {h: i for i, h in enumerate(headers)}
+    need = ["Date", "Time Spent (seconds)", "Activity", "Document", "Category", "Productivity"]
+    missing = [c for c in need if c not in idx]
+    if missing:
+        raise ValueError(f"response is missing columns {missing}; headers were {headers}")
+    return idx
+
+
+def store_chunk(db, c0, c1, source, rows, headers):
+    """Per-day atomic delete-and-reinsert. Never upsert: the API emits
+    byte-identical duplicate rows, so a natural key loses them, and activity
+    names mutate retroactively, so a stale row would linger under its old name."""
+    idx = col_index(headers)
+    by_day = {}
+    for row in rows:
+        day = row[idx["Date"]][:10]
+        by_day.setdefault(day, []).append((
+            day, row[idx["Date"]], source, row[idx["Time Spent (seconds)"]],
+            row[idx["Activity"]], row[idx["Document"]], row[idx["Category"]],
+            row[idx["Productivity"]], now()))
+    span = [(c0 + timedelta(days=i)).isoformat() for i in range((c1 - c0).days + 1)]
+    stray = [d for d in by_day if d not in span]
+    if stray:
+        raise ValueError(f"API returned days outside the requested window: {stray[:5]}")
+    db.execute("BEGIN")
+    for day in span:
+        db.execute("DELETE FROM intervals WHERE day=? AND source=?", (day, source))
+        if by_day.get(day):
+            db.executemany(
+                "INSERT INTO intervals (day, ts, source, seconds, activity, document, category,"
+                " productivity, fetched_at) VALUES (?,?,?,?,?,?,?,?,?)", by_day[day])
+    db.commit()
+    return sum(r[idx["Time Spent (seconds)"]] for r in rows)
+
+
+def fetch_facts(db, start, end, refresh=False, size=CHUNK_DAYS):
+    print(f"== facts {start} -> {end} (5-min buckets, window titles, 3 sources) ==", flush=True)
+    todo = list(chunks(start, end, size))
+    total_chunks = len(todo) * len(SOURCES)
+    done = failed = 0
+    t_start = time.time()
+
+    for c0, c1 in todo:
+        for source in SOURCES:
+            pk = f"kind=document;src={source};{c0}..{c1}"
+            if already_ok(db, "anapi/data", pk) and not refresh:
+                done += 1
+                continue
+            ok = _fetch_one(db, c0, c1, source, pk)
+            done += 1
+            if not ok:
+                failed += 1
+            if done % 25 == 0 or done == total_chunks:
+                el = time.time() - t_start
+                rate = el / max(done, 1)
+                left = (total_chunks - done) * rate
+                print(f"  [{done}/{total_chunks}] {c0}..{c1} "
+                      f"elapsed {el/60:.0f}m, eta {left/60:.0f}m, {failed} failed", flush=True)
+    print(f"  facts done: {done} chunk-passes, {failed} failed", flush=True)
+    return failed
+
+
+def _fetch_one(db, c0, c1, source, pk, depth=0):
+    r, elapsed = get(f"{ANAPI}/data", {
+        "perspective": "interval", "resolution_time": "minute",
+        "restrict_kind": "document", "restrict_source_type": source,
+        "restrict_begin": c0.isoformat(), "restrict_end": c1.isoformat(),
+        "format": "json"})
+
+    if r is None:                       # 504 -- halve and retry
+        if depth >= 3 or c0 == c1:
+            log_fetch(db, "anapi/data", pk, 504, None, None, None, elapsed, False, "gateway timeout")
+            print(f"    {c0}..{c1} {source}: 504, giving up at depth {depth}", flush=True)
+            return False
+        mid = c0 + timedelta(days=(c1 - c0).days // 2)
+        print(f"    {c0}..{c1} {source}: 504, splitting", flush=True)
+        a = _fetch_one(db, c0, mid, source, f"kind=document;src={source};{c0}..{mid}", depth + 1)
+        b = _fetch_one(db, mid + timedelta(days=1), c1, source,
+                       f"kind=document;src={source};{mid + timedelta(days=1)}..{c1}", depth + 1)
+        if a and b:
+            log_fetch(db, "anapi/data", pk, 200, None, None, None, elapsed, True, "split")
+        return a and b
+
+    try:
+        body = r.json()
+    except ValueError as e:
+        log_fetch(db, "anapi/data", pk, r.status_code, None, None, len(r.content), elapsed,
+                  False, f"unparseable: {e}")
+        return False
+    if "rows" not in body:
+        log_fetch(db, "anapi/data", pk, r.status_code, None, None, len(r.content), elapsed,
+                  False, json.dumps(body)[:300])
+        print(f"    {c0}..{c1} {source}: no rows key -- {str(body)[:120]}", flush=True)
+        return False
+
+    save_raw(f"{c0.year}/{c0.month:02d}/facts-{c0}_{c1}-{source}.json.gz", r.text)
+    try:
+        secs = store_chunk(db, c0, c1, source, body["rows"], body["row_headers"])
+    except ValueError as e:
+        log_fetch(db, "anapi/data", pk, r.status_code, len(body["rows"]), None, len(r.content),
+                  elapsed, False, str(e))
+        print(f"    {c0}..{c1} {source}: {e}", flush=True)
+        return False
+    log_fetch(db, "anapi/data", pk, 200, len(body["rows"]), secs, len(r.content), elapsed, True)
+    return True
+
+
+# --------------------------------------------------------------- derived
+
+def rebuild_documents(db):
+    print("== documents dimension + FTS ==", flush=True)
+    db.execute("DELETE FROM documents")
+    db.execute("""
+        INSERT INTO documents (document, activity, first_seen, last_seen, total_seconds, n_rows)
+        SELECT document, MIN(activity), MIN(ts), MAX(ts), SUM(seconds), COUNT(*)
+        FROM intervals GROUP BY document""")
+    db.commit()
+    n = db.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+    print(f"  {n:,} distinct documents", flush=True)
+    try:
+        import sqlite_utils
+        d = sqlite_utils.Database(DB_PATH)
+        if "documents_fts" in d.table_names():
+            d["documents"].disable_fts()
+        d["documents"].enable_fts(["document", "activity"], create_triggers=True, tokenize="porter")
+        print("  FTS enabled on documents(document, activity)", flush=True)
+    except Exception as e:
+        print(f"  FTS skipped ({e}) -- ingest is unaffected", flush=True)
+
+
+def verify(db):
+    """Every stored (day, source) must equal the authoritative per-source total.
+
+    Comparing against the *unfiltered* total instead would flag 28 correct days
+    as broken, because an unfiltered query silently omits mobile time.
+    """
+    today = date.today().isoformat()
+    bad = db.execute("""
+        SELECT t.day, t.source, t.api_seconds, COALESCE(SUM(i.seconds), 0) AS stored
+        FROM day_source_totals t
+        LEFT JOIN intervals i ON i.day = t.day AND i.source = t.source
+        GROUP BY t.day, t.source
+        HAVING stored != t.api_seconds ORDER BY t.day, t.source""").fetchall()
+    stale = [b for b in bad if b[0] == today]
+    bad = [b for b in bad if b[0] != today]
+    print(f"== verify: {len(bad)} (day, source) pairs disagree ==", flush=True)
+    for day, source, api, stored in bad[:40]:
+        print(f"  {day} {source}: api={api:,}s stored={stored:,}s "
+              f"delta={stored - api:+,}s", flush=True)
+    if len(bad) > 40:
+        print(f"  ... and {len(bad) - 40} more", flush=True)
+    if stale:
+        print(f"  ({len(stale)} today-only diffs ignored -- today is still accumulating)",
+              flush=True)
+
+    lost = db.execute("""
+        SELECT COUNT(*), COALESCE(SUM(s.secs - t.api_seconds), 0) FROM day_totals t
+        JOIN (SELECT day, SUM(api_seconds) secs FROM day_source_totals GROUP BY day) s
+          ON s.day = t.day WHERE s.secs > t.api_seconds""").fetchone()
+    if lost and lost[0]:
+        print(f"  note: on {lost[0]} days the per-source passes hold {lost[1]/3600:,.1f} h "
+              f"that an unfiltered query does not return", flush=True)
+    return bad
+
+
+def status(db):
+    q = lambda s: db.execute(s).fetchone()
+    rows, secs = q("SELECT COUNT(*), COALESCE(SUM(seconds),0) FROM intervals")
+    days = q("SELECT COUNT(DISTINCT day) FROM intervals")[0]
+    lo, hi = q("SELECT MIN(day), MAX(day) FROM intervals")
+    sweep_days = q("SELECT COUNT(*) FROM day_totals")[0]
+    summaries = q("SELECT COUNT(DISTINCT day) FROM daily_summaries")[0]
+    ok, bad = q("SELECT SUM(ok), SUM(1-ok) FROM fetch_log")
+    size = DB_PATH.stat().st_size / 1e6 if DB_PATH.exists() else 0
+    raw = sum(f.stat().st_size for f in RAW_DIR.rglob("*.gz")) / 1e6 if RAW_DIR.exists() else 0
+    print(f"db            {DB_PATH}  ({size:,.0f} MB)")
+    print(f"raw responses {raw:,.0f} MB")
+    print(f"intervals     {rows:,} rows, {secs/3600:,.0f} h, {days:,} days, {lo} .. {hi}")
+    print(f"day_totals    {sweep_days:,} days with data (authoritative)")
+    print(f"summaries     {summaries:,} days of frozen rollups")
+    print(f"fetch_log     {ok or 0:,} ok, {bad or 0:,} failed")
+    if sweep_days:
+        print(f"coverage      {days/sweep_days*100:.1f}% of days with data are ingested")
+
+
+# --------------------------------------------------------------- main
+
+def main():
+    global KEY
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["backfill", "daily", "sweep", "verify", "status"])
+    ap.add_argument("--start", help="YYYY-MM-DD (default 2014-04-01)")
+    ap.add_argument("--end", help="YYYY-MM-DD (default today)")
+    ap.add_argument("--refresh", action="store_true", help="ignore fetch_log, re-pull")
+    ap.add_argument("--chunk-days", type=int, default=CHUNK_DAYS)
+    ap.add_argument("--trailing", type=int, default=30, help="daily: days to re-pull")
+    args = ap.parse_args()
+
+    KEY = api_key()
+    db = connect()
+    start = date.fromisoformat(args.start) if args.start else ARCHIVE_START
+    end = date.fromisoformat(args.end) if args.end else date.today()
+
+    if args.command == "status":
+        return status(db)
+    if args.command == "verify":
+        return verify(db)
+    if args.command == "sweep":
+        sweep(db, start, end, args.refresh)
+        return
+
+    t0 = time.time()
+    if args.command == "backfill":
+        snapshot_refs(db)
+        sweep(db, start, end, args.refresh)
+        fetch_summaries(db, start, end)
+        fetch_ephemeral(db)
+        failed = fetch_facts(db, start, end, args.refresh, args.chunk_days)
+        rebuild_documents(db)
+        bad = verify(db)
+        print(f"\n== backfill finished in {(time.time()-t0)/60:.0f} min ==", flush=True)
+        status(db)
+        if failed or bad:
+            sys.exit(1)
+    else:  # daily
+        fetch_ephemeral(db)
+        changed = sweep(db, end - timedelta(days=args.trailing), end, refresh=True)
+        fetch_facts(db, end - timedelta(days=args.trailing), end, refresh=True, size=args.chunk_days)
+        for day in changed:
+            d = date.fromisoformat(day)
+            for source in SOURCES:
+                _fetch_one(db, d, d, source, f"kind=document;src={source};{d}..{d}")
+        fetch_summaries(db, start, end)
+        snapshot_refs(db)
+        rebuild_documents(db)
+        status(db)
+
+
+if __name__ == "__main__":
+    main()
